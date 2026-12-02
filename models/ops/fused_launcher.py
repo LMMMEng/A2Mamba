@@ -1,0 +1,176 @@
+"""Low-overhead launcher for the fused Triton kernels (triton 2.3.1).
+
+`kernel[grid](...)` costs 55-190 us of host time per launch in this Triton
+version (argument binding, specialization key, options parsing).  Here a kernel
+is compiled once (`warmup=True`, no launch) and afterwards launched through the
+compiled C launcher, with the whole argument signature cached:
+
+    run = runner(_ln_fwd, grid, args, num_warps=4, **constexprs)   # once per shape
+    run(args)                                                      # every call
+
+so a call costs one dict lookup plus the C launch.  The cache key spells out
+everything Triton specializes on -- constexpr values, tensor dtypes, the
+divisibility / ==1 flags of the integer arguments and the 16-byte alignment of
+every pointer -- and the stream is read with `_cuda_getCurrentRawStream`
+(0.2 us) instead of `torch.cuda.current_stream()` (7 us).
+"""
+import torch
+
+_CACHE = {}
+_I32 = 2 ** 31
+_RAW_STREAM = getattr(torch._C, '_cuda_getCurrentRawStream', None)
+
+
+def _arg_key(a):
+    if a is None:
+        return ("none",)
+    if torch.is_tensor(a):
+        return (a.dtype, a.data_ptr() & 15 == 0)
+    if isinstance(a, bool):
+        return ("i1",)
+    if isinstance(a, int):
+        return ("i32" if -_I32 <= a < _I32 else "i64", a % 16 == 0, a % 8 == 0, a == 1)
+    return ("fp32",)
+
+
+def _entry(jit_fn, grid, args, num_warps, constexprs):
+    """Compile once and return the direct-launch entry (or None for the plain path)."""
+    key = (jit_fn, tuple(constexprs.items()), grid, num_warps, torch.cuda.current_device(),
+           tuple(map(_arg_key, args)))
+    ent = _CACHE.get(key)
+    if ent is not None:
+        return ent
+    compiled = jit_fn.run(*args, grid=grid, warmup=True, num_warps=num_warps, **constexprs)
+    try:
+        compiled._init_handles()
+        cd = compiled.cluster_dims
+        ent = (compiled.run,
+               (grid[0], grid[1], grid[2], compiled.num_warps, compiled.num_ctas,
+                cd[0], cd[1], cd[2], compiled.shared),
+               compiled.function, compiled, key[4])
+    except Exception:                                    # API drift: plain path
+        ent = None
+    _CACHE[key] = ent
+    return ent
+
+
+def _run(ent, args):
+    run, prefix, function, compiled, dev = ent
+    stream = _RAW_STREAM(dev) if _RAW_STREAM is not None else torch.cuda.current_stream().cuda_stream
+    run(*prefix, stream, function, None, None, compiled, *args)
+
+
+_PLANS = {}
+_FAST = {}
+
+
+def aligned(t):
+    """A 16-byte-aligned version of `t` (clones only misaligned slices).
+
+    Triton specialises on `data_ptr() % 16`; a *contiguous* slice such as
+    `torch.split`'s output can still sit at an odd byte offset, and the compiled
+    vectorised load would then fault.  The wrappers normalise here instead of
+    putting a per-call pointer into the cache key.
+    """
+    if type(t) is torch.Tensor and (t.data_ptr() & 15):
+        return t.clone()
+    return t
+
+
+_I32_MAX = 2 ** 31 - 1
+
+
+def _sig(args):
+    """Plan-key tail: element types of the tensors and the values of the int args.
+
+    Both are stable across calls (pointer values are not - every intermediate is
+    freshly allocated), so the cache hits, and both are what Triton specialises on.
+    Kept to two attribute reads per tensor: this runs on every launch.
+    """
+    out = []
+    for a in args:
+        t = type(a)
+        if t is torch.Tensor:
+            out.append(a.dtype)
+        elif t is int:
+            out.append(a)
+    return tuple(out)
+
+
+def plan_for(jit_fn, grid, args, num_warps=4, **constexprs):
+    """Cached `runner` keyed on everything Triton specialises on, built cheaply.
+
+    `runner` rebuilds the full launcher key (types, divisibility flags, alignment)
+    on every call, which measured ~12 us; this key keeps the parts that actually
+    vary -- tensor dtype/alignment, grid, warps and the constexpr values -- at
+    ~2 us.
+    """
+    key = (jit_fn, grid, num_warps, tuple(constexprs.values()), _sig(args))
+    p = _PLANS.get(key)
+    if p is None:
+        for a in args:                  # the int32 element-offset bound, once
+            if type(a) is torch.Tensor and a.numel() > _I32_MAX:
+                raise RuntimeError(
+                    f'a2mamba_accel: tensor with {a.numel()} elements exceeds the int32 '
+                    f'element-offset range of the kernels (2**31-1); split the batch')
+        p = _PLANS[key] = runner(jit_fn, grid, args, num_warps=num_warps, **constexprs)
+    return p
+
+
+def _arg_sig(args):
+    """Per-argument specialisation signature (dtype, alignment, int flags).
+
+    `_entry` keys on exactly this; `plan_fast` folds it into the plan key so a
+    caller that forgets a dtype cannot reuse an fp32 plan with fp16 arguments.
+    """
+    out = []
+    for a in args:
+        t = type(a)
+        if t is torch.Tensor:
+            out.append((a.dtype, a.data_ptr() & 15 == 0))
+        elif t is bool:
+            out.append(('i1',))
+        elif t is int:
+            out.append((a == 1, a % 16 == 0, a % 8 == 0))
+    return tuple(out)
+
+
+def plan_fast(jit_fn, key, grid, args, num_warps=4, **constexprs):
+    """Cached direct launcher keyed on a tuple the caller builds itself.
+
+    `plan_for` rebuilds the signature from the tensors on every call (~10 us of
+    dtype reads and tuple building); the training and inference paths are
+    host-bound, so their hot wrappers keep a key that pins the shapes, flags and
+    device.  The argument signature (dtypes, alignment, int specialisation) is
+    still checked on every call -- a few attribute reads -- because a key that
+    omits it silently reuses an fp32 plan for fp16 arguments.
+    """
+    k = (jit_fn, key, _arg_sig(args))
+    p = _FAST.get(k)
+    if p is None:
+        for a in args:
+            if type(a) is torch.Tensor and a.numel() > _I32_MAX:
+                raise RuntimeError(
+                    f'a2mamba_accel: tensor with {a.numel()} elements exceeds the int32 '
+                    f'element-offset range of the kernels (2**31-1); split the batch')
+        grid = tuple(grid) + (1,) * (3 - len(grid))
+        ent = _entry(jit_fn, grid, args, num_warps, constexprs)
+        if ent is None:
+            def p(a, _g=grid, _n=num_warps, _c=constexprs):
+                jit_fn[_g](*a, num_warps=_n, **_c)
+        else:
+            p = lambda a, _e=ent: _run(_e, a)
+        _FAST[k] = p
+    return p
+
+
+def runner(jit_fn, grid, args, num_warps=4, **constexprs):
+    """A cached callable `run(args)` for this kernel/grid/argument signature."""
+    grid = tuple(grid) + (1,) * (3 - len(grid))
+    ent = _entry(jit_fn, grid, args, num_warps, constexprs)
+    if ent is None:
+        def plain(a):
+            jit_fn[grid](*a, num_warps=num_warps, **constexprs)
+        return plain
+    return lambda a: _run(ent, a)
+
