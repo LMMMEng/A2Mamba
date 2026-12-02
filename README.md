@@ -83,8 +83,10 @@ python3 validate.py \
 ```
 
 # Dense Predictions
-[Object Detection](detection/)  
-[Semantic Segmentation](segmentation/)   
+To train and evaluate `A2Mamba` on dense prediction tasks, see:
+
+- [Object Detection](detection/)
+- [Semantic Segmentation](segmentation/)
 
 # Citation
 If you find this project useful for your research, please consider citing:
