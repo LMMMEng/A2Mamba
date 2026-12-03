@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from .fused_launcher import aligned, plan_fast
+from .fused_dw import _const_vec
 
 
 def _next_pow2(n):

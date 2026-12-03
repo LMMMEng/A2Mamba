@@ -27,8 +27,6 @@ gradients come from two atomics-free kernels -- a query-centric gather (dq, the
 softmax backward ds, dattn) and a key-centric scatter (dk, dv, drpb) in which every
 key gathers the queries whose window contains it (p = n + o*d, tap k = j(p) - o).
 """
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -36,12 +34,8 @@ import triton.language as tl
 from .fused_launcher import aligned, plan_fast
 
 _UNROLL = 8          # taps in flight per rolled iteration
-_BHW = int(os.environ.get('A2M_NA_BHW', '32'))       # pixels per program
-_WARPS = int(os.environ.get('A2M_NA_WARPS', '4'))
-# fp32 mode: do the qk/av loads in fp16 (half the traffic).  natten's own fp32
-# path already computes the scores with TF32, so this is the same precision
-# class, and at large batch the kernels are bandwidth-bound.
-_NA_FP16 = os.environ.get('A2M_NA_FP16', '0') == '1'   # off: no measurable gain for 'l'
+_BHW = 32            # pixels per program
+_WARPS = 4
 
 
 def _next_pow2(n):
@@ -103,7 +97,7 @@ def _na_qk(Q, K, RPB, OUT, H, W, HW, NH: tl.constexpr,
             kw = tc % KW
             koff = (qbase + (sy + kh * DH) * W + (sx + kw * DW))[:, None]
             k = tl.load(K + koff * D + c[None, :], mask=m[:, None] & cm[None, :], other=0.0)
-            v = tl.sum(q * k, 1)
+            v = tl.sum(q.to(tl.float32) * k.to(tl.float32), 1)
             if HAS_RPB:
                 rh = kh - jh + KH - 1
                 rw = kw - jw + KW - 1
@@ -154,7 +148,7 @@ def _na_av(ATT, V, V2, OUT, H, W, HW, NH: tl.constexpr,
             # pairs), which silently reads the neighbouring pixel's scores
             a = tl.load(ATT + (base + hw) * K2 + t, mask=m, other=0.0)
             voff = (base + (sy + kh * DH) * W + (sx + kw * DW))[:, None] * D + c[None, :]
-            v = tl.load(V + voff, mask=m[:, None] & cm[None, :], other=0.0)
+            v = tl.load(V + voff, mask=m[:, None] & cm[None, :], other=0.0).to(tl.float32)
             if HAS_V2:
                 if V2_PACKED:
                     # the addend is this buffer's branch-0 region, already written by
@@ -162,10 +156,10 @@ def _na_av(ATT, V, V2, OUT, H, W, HW, NH: tl.constexpr,
                     hw2 = (sy + kh * DH) * W + (sx + kw * DW)
                     v2off = (((b.to(tl.int64) * 2 * NH + h) * D + c.to(tl.int64))[None, :]
                              * HW + hw2[:, None])
-                    v += tl.load(V2 + v2off, mask=m[:, None] & cm[None, :], other=0.0)
+                    v += tl.load(V2 + v2off, mask=m[:, None] & cm[None, :], other=0.0).to(tl.float32)
                 else:
-                    v += tl.load(V2 + voff, mask=m[:, None] & cm[None, :], other=0.0)
-            acc += a[:, None] * v
+                    v += tl.load(V2 + voff, mask=m[:, None] & cm[None, :], other=0.0).to(tl.float32)
+            acc += a.to(tl.float32)[:, None] * v
     if OUT_MODE == 0:                       # (B, nh, H*W, d)
         dst = (base + hw)[:, None] * D + c[None, :]
         msk = ok[:, None] & cm[None, :]
@@ -332,20 +326,21 @@ def _na_bwd_scatter(Q, DOUT, ATT, DS, DK, DV, DRPB, H, W, HW,
         tl.store(DV + row * D + c[None, :], dv.to(DV.dtype.element_ty), mask=lmask)
 
 
-def _na_qk_run(q, k, rpb, window, dilation, allow_cast=True):
+def _na_qk_run(q, k, rpb, window, dilation):
     """softmax_t(q . k_shift + rpb), out (B, nh, H, W, kh*kw); returns (out, q, k, rpb used)."""
     B, NH, H, W, D = q.shape
-    q = q.contiguous()
-    k = k.contiguous()
+    q = aligned(q.contiguous())
+    k = aligned(k.contiguous())
+    rpb = aligned(rpb.contiguous()) if rpb is not None else None
     kh, kw = window
     dh, dw = dilation
     assert kh * dh <= H and kw * dw <= W, (
         f'window*dilation ({kh}x{dh}, {kw}x{dw}) exceeds the {H}x{W} map; natten '
         f'rejects this too, the sliding-window rule is undefined there')
     HW = H * W
-    if _NA_FP16 and allow_cast and q.dtype == torch.float32:      # bandwidth: see _NA_FP16
-        q, k = q.half(), k.half()
-        rpb = rpb.half() if rpb is not None else None
+    assert rpb is None or rpb.shape[0] == NH, (
+        f'rpb has {rpb.shape[0]} heads, the query has {NH}; natten rejects a '
+        f'mismatch too, the kernel indexes the table per head')
     out = torch.empty((B, NH, H, W, kh * kw), dtype=q.dtype, device=q.device)
     bhw = _BHW
     r = rpb if rpb is not None else q
@@ -361,7 +356,7 @@ def _na_qk_run(q, k, rpb, window, dilation, allow_cast=True):
 
 
 def _na_grad(q, k, v, attn, datt, dout, window, dilation, has_rpb, need_q, need_k, need_v,
-             need_rpb, fused_av):
+             need_rpb, fused_av, rpb_dtype=None):
     """Gradients of attn = softmax(q.k + rpb) and (if fused_av) out = attn @ v, in two
     atomics-free kernels: a query-centric gather (dq, ds, dattn) and a key-centric
     scatter (dk, dv, drpb).  Returns dq, dk, dv, drpb, dattn."""
@@ -370,16 +365,25 @@ def _na_grad(q, k, v, attn, datt, dout, window, dilation, has_rpb, need_q, need_
     dh, dw = dilation
     HW = H * W
     do_qk = need_q or need_k or need_rpb
-    datt = datt.contiguous() if datt is not None else attn
+    datt = datt.contiguous() if datt is not None else (
+        torch.zeros_like(attn) if do_qk else attn)
     dout = dout.contiguous() if dout is not None else q
     v = v if v is not None else q
-    dq = torch.empty_like(q) if need_q else q
+    assert v.shape[-1] == D and v.shape[2:4] == (H, W), (
+        f'value {tuple(v.shape)} must be (B, NH, H, W, {D}) for the gradient kernels')
+    # the kernels store these unconditionally, so the buffers must exist even when
+    # the corresponding gradient is not requested (returning `q` would be overwritten)
+    dq = torch.empty_like(q) if do_qk else q
     ds = torch.empty(attn.shape, dtype=torch.float32, device=q.device) if do_qk else attn
     datout = torch.empty_like(attn) if fused_av else attn
-    dk = torch.empty_like(k) if need_k else q
-    dv = torch.empty_like(v) if (fused_av and need_v) else q
-    drpb = (torch.zeros((NH, 2 * kh - 1, 2 * kw - 1), dtype=torch.float32, device=q.device)
-            if need_rpb else torch.empty((1,), dtype=torch.float32, device=q.device))
+    dk = torch.empty_like(k) if do_qk else q
+    dv = torch.empty_like(v) if fused_av else q
+    # the scatter kernel stores drpb unconditionally: the buffer must always have
+    # its full shape (a 1-element placeholder would be written out of bounds)
+    drpb = torch.zeros((NH, 2 * kh - 1, 2 * kw - 1), dtype=torch.float32,
+                       device=q.device) if need_rpb else torch.empty(
+                           (NH, 2 * kh - 1, 2 * kw - 1), dtype=torch.float32,
+                           device=q.device)
     bhw = _BHW
     grid = (B * NH * triton.cdiv(HW, bhw),)
     if do_qk or fused_av:
@@ -397,7 +401,8 @@ def _na_grad(q, k, v, attn, datt, dout, window, dilation, has_rpb, need_q, need_
                   RHP=_next_pow2((2 * kh - 1) * (2 * kw - 1)),
                   DO_QK=do_qk, DO_AV=fused_av, HAS_RPB=has_rpb)(args)
     return (dq if need_q else None, dk if need_k else None, dv if (fused_av and need_v) else None,
-            drpb.to(q.dtype) if need_rpb else None, datout if fused_av else None)
+            drpb.to(rpb_dtype if rpb_dtype is not None else q.dtype)
+            if need_rpb else None, datout if fused_av else None)
 
 
 class NAQK(torch.autograd.Function):
@@ -405,18 +410,20 @@ class NAQK(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, rpb, window, dilation):
-        attn, q_, k_, _ = _na_qk_run(q, k, rpb, window, dilation, allow_cast=False)
+        attn, q_, k_, _ = _na_qk_run(q, k, rpb, window, dilation)
         ctx.save_for_backward(q_, k_, attn)
-        ctx.meta = (window, dilation, rpb is not None)
+        ctx.meta = (window, dilation, rpb is not None,
+                    rpb.dtype if rpb is not None else None)
         return attn
 
     @staticmethod
     def backward(ctx, datt):
         q, k, attn = ctx.saved_tensors
-        window, dilation, has_rpb = ctx.meta
+        window, dilation, has_rpb, rpb_dtype = ctx.meta
         nq, nk, nr = ctx.needs_input_grad[:3]
         dq, dk, _, drpb, _ = _na_grad(q, k, None, attn, datt, None, window, dilation, has_rpb,
-                                      nq, nk, False, nr, fused_av=False)
+                                      nq, nk, False, nr, fused_av=False,
+                                      rpb_dtype=rpb_dtype)
         return dq, dk, drpb, None, None
 
 
@@ -425,20 +432,22 @@ class NAQKAV(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, rpb, window, dilation):
-        attn, q_, k_, _ = _na_qk_run(q, k, rpb, window, dilation, allow_cast=False)
+        attn, q_, k_, _ = _na_qk_run(q, k, rpb, window, dilation)
         v_ = v.contiguous()
         out = torch.empty_like(v_)
-        _na_av_run(attn, v_, out, window, dilation, allow_cast=False)
+        _na_av_run(attn, v_, out, window, dilation)
         ctx.save_for_backward(q_, k_, v_, attn)
-        ctx.meta = (window, dilation, rpb is not None)
+        ctx.meta = (window, dilation, rpb is not None,
+                    rpb.dtype if rpb is not None else None)
         return attn, out
 
     @staticmethod
     def backward(ctx, datt, dout):
         q, k, v, attn = ctx.saved_tensors
-        window, dilation, has_rpb = ctx.meta
+        window, dilation, has_rpb, rpb_dtype = ctx.meta
         dq, dk, dv, drpb, _ = _na_grad(q, k, v, attn, datt, dout, window, dilation, has_rpb,
-                                       *ctx.needs_input_grad[:4], fused_av=True)
+                                       *ctx.needs_input_grad[:4], fused_av=True,
+                                       rpb_dtype=rpb_dtype)
         return dq, dk, dv, drpb, None, None
 
 
@@ -464,7 +473,7 @@ def na_qk_scores(q, k, window, dilation, rpb=None):
 
 
 def _na_av_run(attn, v, out, window, dilation, v_add=None, mode=0, branch=0,
-               packed_add=False, allow_cast=True):
+               packed_add=False):
     B, NH, H, W, D = v.shape
     if not v.is_contiguous():
         v = v.contiguous()
@@ -474,18 +483,13 @@ def _na_av_run(attn, v, out, window, dilation, v_add=None, mode=0, branch=0,
         attn = attn.contiguous()
     attn = aligned(attn)
     v = aligned(v)
-    out = aligned(out)
+    if out.data_ptr() & 15 or not out.is_contiguous():
+        raise ValueError("NA output must be contiguous and 16-byte aligned")
     kh, kw = window
     dh, dw = dilation
     assert kh * dh <= H and kw * dw <= W, (
         f'window*dilation ({kh}x{dh}, {kw}x{dw}) exceeds the {H}x{W} map')
     HW = H * W
-    if _NA_FP16 and allow_cast and v.dtype == torch.float32:      # bandwidth: see _NA_FP16
-        v = v.half()
-        if v_add is not None and not packed_add:
-            v_add = v_add.half()
-        if attn.dtype == torch.float32:
-            attn = attn.half()
     bhw = _BHW
     v2 = v_add if v_add is not None else v
     args = (attn, v, v2, out, H, W, HW)
@@ -507,7 +511,7 @@ class NAV(torch.autograd.Function):
         attn = attn.contiguous()
         v = v.contiguous()
         out = torch.empty(tuple(v.shape), dtype=v.dtype, device=v.device)
-        _na_av_run(attn, v, out, window, dilation, allow_cast=False)
+        _na_av_run(attn, v, out, window, dilation)
         ctx.save_for_backward(attn, v)
         ctx.meta = (window, dilation)
         return out

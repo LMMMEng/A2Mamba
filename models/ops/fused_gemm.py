@@ -9,7 +9,6 @@ This kernel does the same arithmetic as one launch:
 
 `fp16` inputs (AMP) accumulate in fp32, like cuDNN.
 """
-import os
 import weakref
 
 import torch
@@ -29,7 +28,7 @@ def _next_pow2(n):
 
 
 @triton.jit
-def _gemm_1x1(X, W, B, Y, K: tl.constexpr, N: tl.constexpr, HW: tl.constexpr,
+def _gemm_1x1(X, W, B, Y, K: tl.constexpr, N: tl.constexpr, HW: tl.constexpr, TF32: tl.constexpr,
               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, HAS_B: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -45,21 +44,17 @@ def _gemm_1x1(X, W, B, Y, K: tl.constexpr, N: tl.constexpr, HW: tl.constexpr,
         km = rk < K
         x = tl.load(xptr + rk[None, :] * HW + rm[:, None], mask=km[None, :] & mm[:, None], other=0.0)
         w = tl.load(W + rn[:, None] * K + rk[None, :], mask=nm[:, None] & km[None, :], other=0.0)
-        acc += tl.dot(x, tl.trans(w), allow_tf32=_GEMM_TF32)
+        acc += tl.dot(x, tl.trans(w), allow_tf32=TF32)
     if HAS_B:
         acc += tl.load(B + rn, mask=nm, other=0.0)[None, :]
     tl.store(Y + b * N * HW + rn[None, :] * HW + rm[:, None], acc,
              mask=nm[None, :] & mm[:, None])
 
 
-_GEMM_BM = int(os.environ.get('A2M_GEMM_BM', '0'))    # 0 = choose per shape
-_GEMM_BN = int(os.environ.get('A2M_GEMM_BN', '0'))
-_GEMM_BK = int(os.environ.get('A2M_GEMM_BK', '0'))
-_GEMM_WARPS = int(os.environ.get('A2M_GEMM_WARPS', '4'))
-# fp32 inputs go through tf32 tensor cores by default (the precision class cuDNN
-# uses for the reference's own convolutions).  A2M_GEMM_TF32=0 gives strict fp32
-# (ieee) at roughly a third of the throughput.
-_GEMM_TF32 = os.environ.get('A2M_GEMM_TF32', '1') == '1'
+_GEMM_WARPS = 4
+# the fp32 dot runs on TF32 tensor cores: the precision class the reference's own
+# cuDNN convolutions use.  fp16 inputs (AMP) ignore the flag.
+_GEMM_TF32 = True
 
 
 def _cfg(N, HW, K):
@@ -68,9 +63,9 @@ def _cfg(N, HW, K):
     # at batch 32: 21 ms -> 17 ms of GEMM device time); smaller N keeps its own tile.
     # bm stays at 64 even for tiny maps: a [32, 256] dot (e.g. a 5x5 stage) makes
     # triton 2.3.1 abort in ConvertLayoutOpToLLVM with "unsupported layout conversion".
-    bm = _GEMM_BM or 64
-    bn = _GEMM_BN or max(16, min(256, _next_pow2(N)))
-    bk = _GEMM_BK or max(16, 32 if K >= 32 else _next_pow2(K))
+    bm = 64
+    bn = max(16, min(256, _next_pow2(N)))
+    bk = max(16, 32 if K >= 32 else _next_pow2(K))
     return bm, bn, bk
 
 
@@ -121,7 +116,7 @@ def fused_conv1x1(x, weight, bias=None):
     args = (xv, w, b, y)
     plan_for(_gemm_1x1, (triton.cdiv(HW, bm), triton.cdiv(N, bn), B), args,
            num_warps=_GEMM_WARPS, K=K, N=N, HW=HW, BM=bm, BN=bn, BK=bk,
-           HAS_B=bias is not None)(args)
+           HAS_B=bias is not None, TF32=_GEMM_TF32)(args)
     return y.view(B, N, H, Wd)
 
 
@@ -132,7 +127,7 @@ def fused_conv1x1(x, weight, bias=None):
 #   dt+Bs+Cs  of the A2SSM input projection (3 splits).
 # ---------------------------------------------------------------------------
 @triton.jit
-def _gemm_1x1_split3(X, W, B, Y1, Y2, Y3, K: tl.constexpr, N: tl.constexpr,
+def _gemm_1x1_split3(X, W, B, Y1, Y2, Y3, K: tl.constexpr, N: tl.constexpr, TF32: tl.constexpr,
                      N1: tl.constexpr, N2: tl.constexpr, HW: tl.constexpr,
                      BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                      HAS_B: tl.constexpr):
@@ -150,7 +145,7 @@ def _gemm_1x1_split3(X, W, B, Y1, Y2, Y3, K: tl.constexpr, N: tl.constexpr,
         km = rk < K
         x = tl.load(xptr + rk[None, :] * HW + rm[:, None], mask=km[None, :] & mm[:, None], other=0.0)
         w = tl.load(W + rn[:, None] * K + rk[None, :], mask=nm[:, None] & km[None, :], other=0.0)
-        acc += tl.dot(x, tl.trans(w), allow_tf32=_GEMM_TF32)
+        acc += tl.dot(x, tl.trans(w), allow_tf32=TF32)
     if HAS_B:
         acc += tl.load(B + rn, mask=nm, other=0.0)[None, :]
     m1 = (nm & (rn < N1))[None, :] & mm[:, None]
@@ -181,5 +176,5 @@ def fused_gemm_split(x, wcat, bcat, splits):
     args = (x, w, bb, outs[0], outs[1], outs[2])
     plan_for(_gemm_1x1_split3, (triton.cdiv(HW, bm), triton.cdiv(N, bn), B), args,
            num_warps=_GEMM_WARPS, K=K, N=N, N1=n1, N2=n2, HW=HW, BM=bm, BN=bn, BK=bk,
-           HAS_B=bcat is not None)(args)
+           HAS_B=bcat is not None, TF32=_GEMM_TF32)(args)
     return tuple(outs[:len(splits)])

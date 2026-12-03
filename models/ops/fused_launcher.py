@@ -30,12 +30,24 @@ def _arg_key(a):
         return ("i1",)
     if isinstance(a, int):
         return ("i32" if -_I32 <= a < _I32 else "i64", a % 16 == 0, a % 8 == 0, a == 1)
-    return ("fp32",)
+    return (type(a).__name__,)
 
 
 def _entry(jit_fn, grid, args, num_warps, constexprs):
     """Compile once and return the direct-launch entry (or None for the plain path)."""
-    key = (jit_fn, tuple(constexprs.items()), grid, num_warps, torch.cuda.current_device(),
+    cur = torch.cuda.current_device()
+    dev = cur
+    for a in args:
+        if torch.is_tensor(a) and a.is_cuda:
+            dev = a.get_device()
+            break
+    if dev != cur:
+        # triton 2.3.1 loads and launches kernels in the *current* device context
+        raise RuntimeError(
+            f'a2mamba_accel: the tensors live on cuda:{dev} but the current device is '
+            f'cuda:{cur}; call torch.cuda.set_device({dev}) or run under '
+            f'torch.cuda.device({dev})')
+    key = (jit_fn, tuple(constexprs.items()), grid, num_warps, dev,
            tuple(map(_arg_key, args)))
     ent = _CACHE.get(key)
     if ent is not None:
@@ -72,7 +84,7 @@ def aligned(t):
     vectorised load would then fault.  The wrappers normalise here instead of
     putting a per-call pointer into the cache key.
     """
-    if type(t) is torch.Tensor and (t.data_ptr() & 15):
+    if isinstance(t, torch.Tensor) and (t.data_ptr() & 15):
         return t.clone()
     return t
 
@@ -81,19 +93,21 @@ _I32_MAX = 2 ** 31 - 1
 
 
 def _sig(args):
-    """Plan-key tail: element types of the tensors and the values of the int args.
+    """Plan-key tail: element types and 16B alignment of the tensors, int arg values.
 
     Both are stable across calls (pointer values are not - every intermediate is
     freshly allocated), so the cache hits, and both are what Triton specialises on.
-    Kept to two attribute reads per tensor: this runs on every launch.
     """
     out = []
     for a in args:
-        t = type(a)
-        if t is torch.Tensor:
-            out.append(a.dtype)
-        elif t is int:
+        if a is None:
+            out.append(("none",))
+        elif torch.is_tensor(a):
+            out.append((a.dtype, a.data_ptr() & 15))
+        elif isinstance(a, int):
             out.append(a)
+        else:
+            out.append(type(a).__name__)
     return tuple(out)
 
 
@@ -105,11 +119,12 @@ def plan_for(jit_fn, grid, args, num_warps=4, **constexprs):
     vary -- tensor dtype/alignment, grid, warps and the constexpr values -- at
     ~2 us.
     """
-    key = (jit_fn, grid, num_warps, tuple(constexprs.values()), _sig(args))
+    key = (jit_fn, grid, num_warps, torch.cuda.current_device(),
+           tuple(sorted(constexprs.items())), _sig(args))
     p = _PLANS.get(key)
     if p is None:
         for a in args:                  # the int32 element-offset bound, once
-            if type(a) is torch.Tensor and a.numel() > _I32_MAX:
+            if torch.is_tensor(a) and a.numel() > _I32_MAX:
                 raise RuntimeError(
                     f'a2mamba_accel: tensor with {a.numel()} elements exceeds the int32 '
                     f'element-offset range of the kernels (2**31-1); split the batch')
@@ -125,13 +140,16 @@ def _arg_sig(args):
     """
     out = []
     for a in args:
-        t = type(a)
-        if t is torch.Tensor:
+        if a is None:
+            out.append(("none",))
+        elif torch.is_tensor(a):
             out.append((a.dtype, a.data_ptr() & 15 == 0))
-        elif t is bool:
-            out.append(('i1',))
-        elif t is int:
+        elif isinstance(a, bool):
+            out.append(("i1",))
+        elif isinstance(a, int):
             out.append((a == 1, a % 16 == 0, a % 8 == 0))
+        else:
+            out.append(type(a).__name__)
     return tuple(out)
 
 
@@ -149,7 +167,7 @@ def plan_fast(jit_fn, key, grid, args, num_warps=4, **constexprs):
     p = _FAST.get(k)
     if p is None:
         for a in args:
-            if type(a) is torch.Tensor and a.numel() > _I32_MAX:
+            if torch.is_tensor(a) and a.numel() > _I32_MAX:
                 raise RuntimeError(
                     f'a2mamba_accel: tensor with {a.numel()} elements exceeds the int32 '
                     f'element-offset range of the kernels (2**31-1); split the batch')

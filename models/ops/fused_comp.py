@@ -87,8 +87,8 @@ class StateAttn(torch.autograd.Function):
         s1, s2 = s1.contiguous(), s2.contiguous()
         B, NH, H, W, D = s1.shape
         out = torch.empty((B, 2 * NH, D, H * W), dtype=s1.dtype, device=s1.device)
-        _na_av_run(attn1, s1, out, window, (1, 1), None, mode=2, branch=0, allow_cast=False)
-        _na_av_run(attn2, s2, out, window, dilation, None, mode=2, branch=1, allow_cast=False)
+        _na_av_run(attn1, s1, out, window, (1, 1), None, mode=2, branch=0)
+        _na_av_run(attn2, s2, out, window, dilation, None, mode=2, branch=1)
         ctx.save_for_backward(attn1, attn2, s1, s2)
         ctx.meta = (window, dilation, NH)
         return out
@@ -97,11 +97,13 @@ class StateAttn(torch.autograd.Function):
     def backward(ctx, dout):
         attn1, attn2, s1, s2 = ctx.saved_tensors
         window, dilation, NH = ctx.meta
-        need_a1, need_a2, need_v = ctx.needs_input_grad[:3]
-        dout = dout.contiguous()
+        need_a1, need_a2, need_s1, need_s2 = ctx.needs_input_grad[:4]
+        B, _, H, W, D = s1.shape
+        # forward writes (B, 2*NH, D, H*W); _na_grad indexes dout as (B, NH, H*W, D)
+        dout = dout.contiguous().reshape(B, 2 * NH, D, H, W).permute(0, 1, 3, 4, 2)
         _, _, dv1, _, da1 = _na_grad(s1, s1, s1, attn1, None, dout[:, :NH], window, (1, 1),
-                                     False, False, False, need_v, False, fused_av=True)
+                                     False, False, False, need_s1, False, fused_av=True)
         _, _, dv2, _, da2 = _na_grad(s2, s2, s2, attn2, None, dout[:, NH:], window, dilation,
-                                     False, False, False, need_v, False, fused_av=True)
+                                     False, False, False, need_s2, False, fused_av=True)
         return (da1 if need_a1 else None, da2 if need_a2 else None,
-                dv1 if need_v else None, dv2 if need_v else None, None, None)
+                dv1 if need_s1 else None, dv2 if need_s2 else None, None, None)

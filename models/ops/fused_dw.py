@@ -12,8 +12,6 @@ The conv input may be the channel slice [chan_off, chan_off + C) of a bigger
 (B, Cx, H, W) tensor whose batch stride is `stride_b` (e.g. the v slice of the
 qkv tensor); the output is always dense (B, C, H, W).
 """
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -21,24 +19,15 @@ import triton.language as tl
 from .fused_launcher import aligned, plan_fast
 
 
-# tile shapes (TH, TW) and num_warps; env overrides exist for tuning only
-def _cfg(name, default):
-    return os.environ.get(name, default)
-
-
-_TILE_TH, _TILE_TW = (int(v) for v in _cfg("A2M_DW_TILE", "8x32").split("x"))
-_TILE_WARPS = int(_cfg("A2M_DW_WARPS", "4"))
+# tile shapes (TH, TW) and num_warps (measured winners)
+_TILE_TH, _TILE_TW = 8, 32
+_TILE_WARPS = 4
 
 
 def _fwd_tile(H, W):
     if H * W < 256:
         return _next_pow2(H), _next_pow2(W), 4
     return _TILE_TH, _TILE_TW, _TILE_WARPS
-
-
-def _wgrad_tile():
-    th, tw = _cfg("A2M_DW_WG_TILE", "8x16").split("x")
-    return int(th), int(tw)
 
 
 _CONST = {}
@@ -200,55 +189,18 @@ def _dw_bwd_dx(DY, X, A, Wt, ASC, DX, DE, XE,
     tl.store(DX + dbase + hs[:, None] * W + ws[None, :], dx.to(DX.dtype.element_ty), mask=inm)
 
 
-@triton.jit
-def _dw_bwd_dw(DY, X, A, ASC, DW, DB, NB,
-               H: tl.constexpr, W: tl.constexpr, SB: tl.constexpr, COFF: tl.constexpr,
-               C: tl.constexpr, K: tl.constexpr, K2P: tl.constexpr, TH: tl.constexpr, TW: tl.constexpr,
-               MODE: tl.constexpr, PREACT: tl.constexpr, POSTACT: tl.constexpr, FP16_IN: tl.constexpr):
-    # one program per (channel, spatial tile); it loops over the batch, keeps the
-    # K*K (+bias) partial sums in registers and adds them to dW once at the end.
-    c = tl.program_id(0)
-    t = tl.program_id(1)
-    tw_tiles = tl.cdiv(W, TW)
-    hs = (t // tw_tiles) * TH + tl.arange(0, TH)
-    ws = (t % tw_tiles) * TW + tl.arange(0, TW)
-    taps = tl.arange(0, K2P)
-    tkh = taps // K
-    tkw = taps % K
-    tm = taps < K * K
-    inm = (hs < H)[:, None] & (ws < W)[None, :]
-    hn = hs[None, :, None] + tkh[:, None, None] - K // 2
-    wn = ws[None, None, :] + tkw[:, None, None] - K // 2
-    msk = (hn >= 0) & (hn < H) & (wn >= 0) & (wn < W) & tm[:, None, None]
-    af = tl.load(ASC + c)
-    acc = tl.zeros([K2P], dtype=tl.float32)
-    bacc = tl.zeros([1], dtype=tl.float32)
-    for b in range(0, NB):
-        ibase = b * SB + (c + COFF) * H * W
-        roff = (b * C + c) * H * W + hs[:, None] * W + ws[None, :]
-        dy = tl.load(DY + roff, mask=inm, other=0.0).to(tl.float32)
-        if MODE == 2:
-            dy *= _act_grad(tl.load(A + roff, mask=inm, other=0.0), POSTACT) * af
-        dy = tl.where(inm, dy, 0.0)
-        bacc += tl.sum(dy)
-        xv = tl.load(X + ibase + hn * W + wn, mask=msk, other=0.0)
-        if MODE == 1:
-            xv = _act(xv.to(tl.float32), PREACT).to(X.dtype.element_ty)
-        if FP16_IN:
-            xv = xv.to(tl.float16).to(tl.float32)
-        else:
-            xv = xv.to(tl.float32)
-        acc += tl.sum(tl.sum(dy[None, :, :] * xv, 2), 1)
-    tl.atomic_add(DW + c * K * K + taps, acc, mask=tm)
-    tl.atomic_add(DB + c, tl.sum(bacc))
-
-
 class FusedDWConv(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, residual_mode, pre_act, post_affine, post_act,
                 fp16_in, stride_b, chan_off):
         B, _, H, W = x.shape
         C, K = weight.shape[0], weight.shape[-1]
+        if not x.is_contiguous():       # the kernels address dense NCHW
+            x = x.contiguous()
+            assert stride_b == C * H * W, "non-contiguous slice input is not supported"
+        assert not (post_affine is not None
+                    and (post_affine[0].requires_grad or post_affine[1].requires_grad)), \
+            "FusedDWConv does not implement post_affine gradients"
         wt = weight.reshape(C, K * K)
         bs = bias.float() if bias is not None else _const_vec(0.0, C, x.device)
         if post_affine is not None:
@@ -278,23 +230,16 @@ class FusedDWConv(torch.autograd.Function):
         dy = dy.contiguous()
         dense_in = chan_off == 0 and stride_b == C * H * W and x.shape[1] == C
         dx = torch.empty_like(x) if dense_in else torch.zeros_like(x)
-        # dw comes from cuDNN: it is 2-7x cheaper than the tap-reduction kernel and it
-        # is exactly what the reference conv produces.  The operands cuDNN needs
+        # dw comes from cuDNN: it is exactly what the reference conv produces and
+        # 2-7x cheaper than a tap reduction.  The operands cuDNN needs
         # (dy * act'(a) * affine, and act(x) for MODE 1) are written by the dx kernel,
         # so the backward still costs two launches.
-        use_cudnn_dw = os.environ.get("A2M_DW_GRAD", "cudnn") != "triton"
-        _dbg = os.environ.get("A2M_DW_DEBUG") == "1"
-        _t0 = __import__("time").perf_counter() if _dbg else 0.0
-        if use_cudnn_dw:
-            dt = torch.float16 if fp16_in else x.dtype
-            write_de = mode == 2 or dt != dy.dtype
-            # a sliced conv input cannot be handed to cuDNN as-is (wrong channel count)
-            write_xe = mode == 1 or dt != x.dtype or x.shape[1] != C
-            de = torch.empty((B, C, H, W), dtype=dt, device=x.device) if write_de else dy
-            xe = torch.empty((B, C, H, W), dtype=dt, device=x.device) if write_xe else x
-        else:
-            de = xe = dx
-            write_de = write_xe = False
+        dt = torch.float16 if fp16_in else x.dtype
+        write_de = mode == 2 or dt != dy.dtype
+        # a sliced conv input cannot be handed to cuDNN as-is (wrong channel count)
+        write_xe = mode == 1 or dt != x.dtype or x.shape[1] != C
+        de = torch.empty((B, C, H, W), dtype=dt, device=x.device) if write_de else dy
+        xe = torch.empty((B, C, H, W), dtype=dt, device=x.device) if write_xe else x
         grid = (B * C, triton.cdiv(H, th) * triton.cdiv(W, tw))
         plan_fast(_dw_bwd_dx, ('dx', B, C, H, W, K, x.device.index, x.dtype, dy.dtype, wt.dtype,
                                stride_b, chan_off, dx.stride(0), mode, pre_act, post_act,
@@ -305,41 +250,21 @@ class FusedDWConv(torch.autograd.Function):
                C=C, K=K, TH=th, TW=tw,
                MODE=mode, PREACT=pre_act, POSTACT=post_act,
                WRITE_DE=write_de, WRITE_XE=write_xe)((dy, x, a, wt, asc, dx, de, xe))
-        if _dbg:
-            _t1 = __import__("time").perf_counter()
-            print(f"dwdbg {C}x{H} mode{mode} dt={de.dtype} wde={write_de} wxe={write_xe} "
-                  f"launch {(_t1 - _t0) * 1e3:.2f} ms", flush=True)
-        if use_cudnn_dw:
-            w4 = wt.reshape(C, 1, K, K)
-            if w4.dtype != de.dtype:
-                w4 = w4.to(de.dtype)
-            # bias=None + output_mask=(False, True, False) on purpose: passing a bias
-            # tensor makes PyTorch run a per-channel loop (384 x .item()) that costs
-            # ~9 ms per call for these shapes; the bias gradient is a plain fp32 sum.
-            _, dw, _ = torch.ops.aten.convolution_backward(
-                de, xe, w4, None, (1, 1), (K // 2, K // 2), (1, 1), False, [0, 0], C,
-                (False, True, False))
-            if bias is None:
-                dbias = None
-            else:
-                dbias = (de if de.dtype == torch.float32 else de.float()).sum(dim=(0, 2, 3)).to(bias.dtype)
-            if _dbg:
-                print(f"   cudnn {(__import__('time').perf_counter() - _t1) * 1e3:.2f} ms", flush=True)
-            return (dx, dw.reshape(C, 1, K, K).to(wt.dtype), dbias, None, None, None, None,
-                    None, None, None)
-        buf = torch.zeros(C * (K * K + 1), dtype=torch.float32, device=x.device)
-        dw, db = buf[:C * K * K], buf[C * K * K:]
-        gth, gtw = _wgrad_tile()
-        plan_fast(_dw_bwd_dw, ('dw', B, C, H, W, K, x.device.index, x.dtype, dy.dtype, asc.dtype,
-                               stride_b, chan_off, mode, pre_act, post_act, fp16_in),
-                  (C, triton.cdiv(H, gth) * triton.cdiv(W, gtw)),
-               (dy, x, a, asc, dw, db, B),
-               H=H, W=W, SB=stride_b, COFF=chan_off,
-               C=C, K=K, K2P=_next_pow2(K * K), TH=gth, TW=gtw,
-               MODE=mode, PREACT=pre_act, POSTACT=post_act, FP16_IN=fp16_in)((dy, x, a, asc, dw, db, B))
-        dbias = db.to(bias.dtype) if bias is not None else None
-        return (dx, dw.reshape(C, 1, K, K).to(wt.dtype), dbias, None, None, None, None, None,
-                None, None)
+        w4 = wt.reshape(C, 1, K, K)
+        if w4.dtype != de.dtype:
+            w4 = w4.to(de.dtype)
+        # bias=None + output_mask=(False, True, False) on purpose: passing a bias
+        # tensor makes PyTorch run a per-channel loop (384 x .item()) that costs
+        # ~9 ms per call for these shapes; the bias gradient is a plain fp32 sum.
+        _, dw, _ = torch.ops.aten.convolution_backward(
+            de, xe, w4, None, (1, 1), (K // 2, K // 2), (1, 1), False, [0, 0], C,
+            (False, True, False))
+        if bias is None:
+            dbias = None
+        else:
+            dbias = (de if de.dtype == torch.float32 else de.float()).sum(dim=(0, 2, 3)).to(bias.dtype)
+        return (dx, dw.reshape(C, 1, K, K).to(wt.dtype), dbias, None, None, None, None,
+                None, None, None)
 
 
 def _dw_forward_nograd(x, weight, bias, residual_mode, pre_act, post_affine, post_act,

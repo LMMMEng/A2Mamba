@@ -14,11 +14,10 @@ from timm.models.pvt_v2 import DropPath, to_2tuple, register_model
 
 from .ops.triton_scan import triton_scan_fn as _triton_scan_fn
 from .ops.fused_dw import fused_dwconv
-from .ops.fused_ln import fused_layernorm
-from .ops.fused_small import fused_a2ssm_epi, fused_residual
+from .ops.fused_ln import fused_layernorm, fused_ln_gate_ln
+from .ops.fused_elementwise import fused_a2ssm_epi, fused_residual
 from .ops.fused_comp import DwResLN, ResDwResLN, StateAttn
 from .ops.fused_rope import fused_rope_split
-from .ops.fused_ln2 import fused_ln_gate_ln
 from .ops.fused_gemm import fused_conv1x1, fused_gemm_split
 from .ops.fused_na import na_av_packed_chw, na_av_packed_ncd, na_qk_av, na_qk_scores
 
@@ -36,6 +35,13 @@ def _other_amp():
 
 def _fp16_math(x, w):
     return _amp16() or x.dtype == torch.float16 or w.dtype == torch.float16
+
+
+def _fused_dtype_ok(x, w):
+    """The fused kernels run fp32 parameters on fp32 or fp16-autocast activations;
+    any other combination is delegated to the reference (which raises its own
+    dtype error, e.g. on `.half()` models or raw fp16 input)."""
+    return w.dtype == torch.float32 and (x.dtype == torch.float32 or _amp16())
 
 def _fold_eval_bn(conv_w, conv_b, bn):
     t = bn.weight / torch.sqrt(bn.running_var + bn.eps)
@@ -374,8 +380,13 @@ class A2SSM(nn.Module):
             raise NotImplementedError
         return D
 
+    def train(self, mode=True):
+        self.__dict__.pop("_neg_exp", None)
+        self.__dict__.pop("_ssm_proj_cat", None)
+        return super().train(mode)
+
     def forward_ssm(self, x, state_params=None):
-        if _other_amp() or not x.is_cuda:
+        if _other_amp() or not x.is_cuda or not _fused_dtype_ok(x, self.conv2d.weight):
             return _ref().A2SSM.forward_ssm(self, x, state_params)
         B, C, H, W = x.shape
         xs = x.flatten(2)
@@ -400,8 +411,8 @@ class A2SSM(nn.Module):
             if torch.is_grad_enabled():
                 state = StateAttn.apply(attn1, attn2, state[0], state[1], ws_odd, dil)
                 state = self.state_fusion(state).flatten(1, 2)
-            elif (min(dil) > 0 and ws_odd[0] <= H and ws_odd[1] <= W
-                  and ws_odd[0] * dil[0] <= H and ws_odd[1] * dil[1] <= W):
+            elif (use_packed := (min(dil) > 0 and ws_odd[0] <= H and ws_odd[1] <= W
+                                 and ws_odd[0] * dil[0] <= H and ws_odd[1] * dil[1] <= W)):
                 nh_, d_ = state[0].shape[1], state[0].shape[4]
                 sbuf = torch.empty((B, 2 * nh_, d_, H * W), dtype=state[0].dtype,
                                    device=state[0].device)
@@ -411,7 +422,7 @@ class A2SSM(nn.Module):
                 state1 = na2d_av(attn1, state[0], kernel_size=ws_odd)
                 state2 = na2d_av(attn2, state[1], kernel_size=ws_odd, dilation=dil)
             if not torch.is_grad_enabled():
-                if min(dil) > 0:
+                if use_packed:
                     state = fused_conv1x1(sbuf, self.state_fusion.weight,
                                           self.state_fusion.bias).flatten(1, 2)
                 else:
@@ -422,7 +433,7 @@ class A2SSM(nn.Module):
         return fused_a2ssm_epi(state, Cs, xs, self.Ds)
 
     def forward(self, x, state_params=None):
-        if _other_amp() or not x.is_cuda:
+        if _other_amp() or not x.is_cuda or not _fused_dtype_ok(x, self.conv2d.weight):
             return _ref().A2SSM.forward(self, x, state_params)
         _, _, H, W = x.shape
         x = fused_dwconv(x, self.conv2d.weight, self.conv2d.bias, residual_mode=2,
@@ -489,7 +500,8 @@ class Attention(nn.Module):
                 nn.init.zeros_(item)
 
     def forward(self, x, pos_enc):
-        if not x.is_cuda or _other_amp() or not isinstance(self.norm, LayerNorm2d):
+        if (not x.is_cuda or _other_amp() or not isinstance(self.norm, LayerNorm2d)
+                or not _fused_dtype_ok(x, self.qkv.weight)):
             return _ref().Attention.forward(self, x, pos_enc)
         sd = self.__dict__
         B, C, H, W = x.shape
@@ -511,12 +523,13 @@ class Attention(nn.Module):
                             stride_b=3 * C * hw, chan_off=2 * C)
         sin, cos = pos_enc
         cfg = sd.get("_cfg")
-        if cfg is None or cfg[0] != (H, W, C):
+        key = (H, W, C, sin.data_ptr(), sin.dtype, cos.data_ptr(), cos.dtype)
+        if cfg is None or cfg[0] != key:
             rpb1_, rpb2_ = _rpb_pair(self)
-            cfg = sd["_cfg"] = ((H, W, C), C // self.num_heads, C // 2, self.num_heads // 2,
+            cfg = sd["_cfg"] = (key, C // self.num_heads, C // 2, self.num_heads // 2,
                                 _ks_odd(self), min(self.window_dilation), rpb1_, rpb2_, sin, cos)
         _, d, _, _, ks, wd_min, rpb1, rpb2, sin, cos = cfg
-        if self.num_heads % 2 == 0 and d % 2 == 0:
+        if self.num_heads % 2 == 0 and d % 4 == 0:
             q1, q2, k1, k2, v1, v2 = fused_rope_split(qkv, sin, cos, self.num_heads, self.scale)
         else:
             q, k, v = rearrange(qkv, 'b (m n c) h w -> m b n h w c', m=3, n=self.num_heads)
@@ -570,7 +583,7 @@ class Attention(nn.Module):
                 x = x.to(torch.float32)
                 gate = gate.to(torch.float32)
                 x = x * gate
-            return self.proj(x)
+                return self.proj(x)
         x = self.ssm(x, state_params=[attn1, attn2, self.window_size, dilation])
         if not torch.is_grad_enabled():
             z = fused_ln_gate_ln(x, lepe, gate, self.norm.weight, self.norm.bias,
@@ -605,7 +618,8 @@ class FFN(nn.Module):
         self.drop = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
     def forward(self, x):
-        if (_other_amp() or not x.is_cuda or type(self.act_layer) is not torch.nn.GELU
+        if (_other_amp() or not x.is_cuda or not _fused_dtype_ok(x, self.fc1.weight)
+                or type(self.act_layer) is not torch.nn.GELU
                 or getattr(self.act_layer, 'approximate', 'none') != 'none'):
             return _ref().FFN.forward(self, x)
         dw, fc2, drop = self.dwconv, self.fc2, self.drop
@@ -662,7 +676,8 @@ class Block(nn.Module):
         if not x.is_cuda:
             return _ref().Block.forward(self, x, pos_enc)
         if (_other_amp() or not isinstance(self.norm1, LayerNorm2d)
-                or not isinstance(self.norm2, LayerNorm2d)):
+                or not isinstance(self.norm2, LayerNorm2d)
+                or not _fused_dtype_ok(x, self.cpe1.weight)):
             return _ref().Block.forward(self, x, pos_enc)
         amp16 = _amp16()
         h16 = torch.float16

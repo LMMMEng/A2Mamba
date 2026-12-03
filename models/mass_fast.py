@@ -46,11 +46,9 @@ class MASS(Attention):
 
     def forward(self, x):
         B, C, H, W = x.shape
-        sd = self.__dict__
-        if sd.get('_pos_enc_hw') != (H, W):
-            sd['_pos_enc'] = self.rope((H, W))
-            sd['_pos_enc_hw'] = (H, W)
-        return super().forward(x, sd['_pos_enc'])
+        # RoPE.forward memoises on the angle buffer's identity/version, so a
+        # .half()/.to()/load_state_dict change always rebuilds the tables
+        return super().forward(x, self.rope((H, W)))
 
 
 if __name__ == '__main__':

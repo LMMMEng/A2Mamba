@@ -63,6 +63,17 @@ import os
 
 import torch
 import triton
+
+if hasattr(triton.language.math, "log1p"):
+    @triton.jit
+    def _log1p(x):
+        return tl.math.log1p(x)
+else:                                   # triton >= 3.2 moved it to libdevice
+    from triton.language.extra import libdevice as _libdevice
+
+    @triton.jit
+    def _log1p(x):
+        return _libdevice.log1p(x)
 import triton.language as tl
 
 # Triton < 3.0 exposes exp2 only as tl.math.exp2 (the release env is triton
@@ -71,6 +82,7 @@ if not hasattr(tl, "exp2"):
     tl.exp2 = tl.math.exp2
 
 _LOG2E = tl.constexpr(1.4426950408889634)
+_I32_MAX = 2 ** 31 - 1
 
 
 @triton.jit
@@ -159,7 +171,7 @@ def _fwd_tile(u_base, d_base, b_base, o_base, a_row, bias, h, offs_c, offs_l,
     if HAS_BIAS:
         d_t = d_t + bias[:, None]
     if SOFTPLUS:
-        d_t = tl.where(d_t <= 20.0, tl.log(1.0 + tl.exp(d_t)), d_t)
+        d_t = tl.where(d_t <= 20.0, _log1p(tl.exp(d_t)), d_t)
 
     decay = tl.exp2(d_t * a_row[:, None] * _LOG2E)
     inc = d_t * u_t * b_v[None, :]
@@ -297,8 +309,8 @@ def _bwd_tile(u_base, d_base, du_base, dd_base, h_base, do_base, b_base, dB_base
         d_n = d_n + bias[:, None]
     d_pre = d_t                                    # delta + bias, pre-softplus
     if SOFTPLUS:
-        d_t = tl.where(d_t <= 20.0, tl.log(1.0 + tl.exp(d_t)), d_t)
-        d_n = tl.where(d_n <= 20.0, tl.log(1.0 + tl.exp(d_n)), d_n)
+        d_t = tl.where(d_t <= 20.0, _log1p(tl.exp(d_t)), d_t)
+        d_n = tl.where(d_n <= 20.0, _log1p(tl.exp(d_n)), d_n)
 
     a_next = tl.exp2(d_n * a_row[:, None] * _LOG2E)
     if TAIL:
@@ -441,11 +453,10 @@ _RUNNER_CACHE: dict = {}   # (kind, ...) -> CompiledKernel runner (or False if u
 # The tuning result is persisted per (GPU name, compute capability, triton
 # version, shape, dtype, options) so a GPU is tuned once and every later
 # process on that GPU starts with the winning config (a different arch always
-# re-tunes). Override the location with A2M_TRITON_CFG_CACHE.
-_CACHE_PATH = os.environ.get(
-    "A2M_TRITON_CFG_CACHE",
-    os.path.join(os.path.expanduser("~/.cache/a2mamba"), "triton_scan_cfg.json"))
-os.makedirs(os.path.dirname(_CACHE_PATH), exist_ok=True)
+# re-tunes).  The cache lives in the user's home; a read-only home simply
+# disables persistence (the sweep result is still correct).
+_CACHE_PATH = os.path.join(os.path.expanduser("~/.cache/a2mamba"),
+                           "triton_scan_cfg.json")
 _DISK_CACHE: dict | None = None
 
 
@@ -473,6 +484,7 @@ def _disk_put(k: str, cfg: tuple) -> None:
     d = _disk_cache()
     d[k] = list(cfg)
     try:
+        os.makedirs(os.path.dirname(_CACHE_PATH), exist_ok=True)
         tmp = f"{_CACHE_PATH}.{os.getpid()}"
         with open(tmp, "w") as f:
             json.dump(d, f, indent=0)
@@ -638,9 +650,9 @@ def _pick_config(batch, C, L, dtype, out_fp32, has_bias, softplus,
 def _prep(u, delta, A, B, delta_bias):
     if u.dim() != 3:
         raise ValueError(f"u must be (batch, C, L), got {tuple(u.shape)}")
-    if u.stride(-1) != 1:
+    if not u.is_contiguous():          # kernels assume stride(1) == L
         u = u.contiguous()
-    if delta.stride(-1) != 1:
+    if not delta.is_contiguous():
         delta = delta.contiguous()
     if B.stride(-1) != 1:
         B = B.contiguous()
@@ -655,8 +667,12 @@ def _prep(u, delta, A, B, delta_bias):
 def _fwd_impl(u, delta, A, B, delta_bias, delta_softplus, out_fp32, config, autotune):
     """Forward; returns (out, cfg)."""
     batch, C, L = u.shape
+    if batch * C * L > _I32_MAX:
+        raise RuntimeError(
+            f'triton_scan: {batch * C * L} elements exceed the int32 element-offset '
+            f'range of the kernels (2**31-1); split the batch')
     if autotune is None:
-        autotune = os.environ.get("A2M_TRITON_AUTOTUNE", "1") == "1"
+        autotune = True
     u, delta, A, B, delta_bias, has_bias = _prep(u, delta, A, B, delta_bias)
     bias = delta_bias if has_bias else u
     out = torch.empty((batch, C, 1, L), device=u.device,
@@ -671,8 +687,10 @@ def _fwd_impl(u, delta, A, B, delta_bias, delta_softplus, out_fp32, config, auto
         cfg = _heuristic_config(batch, C, L)
 
     grid = (triton.cdiv(C, cfg[0]), batch, 1)
-    key = ("fwd", _dev(), batch, C, L, u.dtype, out_fp32, has_bias, delta_softplus,
-           strideB, cfg)
+    key = ("fwd", _dev(), batch, C, L, u.dtype, delta.dtype, A.dtype, B.dtype, bias.dtype,
+           out_fp32, has_bias, delta_softplus, strideB, cfg,
+           u.data_ptr() & 15 == 0, delta.data_ptr() & 15 == 0, A.data_ptr() & 15 == 0,
+           B.data_ptr() & 15 == 0, bias.data_ptr() & 15 == 0)
     runner = _RUNNER_CACHE.get(key)
     if runner is None:
         compiled = _fwd_compile(u, delta, A, B, bias, out, C, L, strideB,
@@ -703,6 +721,7 @@ def triton_selective_scan(u, delta, A, B, delta_bias=None, delta_softplus=True,
               batch stride matter (torch.split views are fine)
     Returns (batch, C, 1, L), fp32 when out_fp32 else u.dtype.
     """
+    assert A.shape[1] == 1, "triton_selective_scan implements d_state == 1 only"
     out, _ = _fwd_impl(u, delta, A, B, delta_bias, delta_softplus, out_fp32,
                        config, autotune)
     return out
@@ -746,6 +765,10 @@ class SelectiveScanTritonFn(torch.autograd.Function):
         if dout.dim() != 4:
             dout = dout.reshape(dout.shape[0], dout.shape[1], 1, dout.shape[-1])
         batch, C, L = u.shape
+        if batch * C * L > _I32_MAX:
+            raise RuntimeError(
+                f'triton_scan: {batch * C * L} elements exceed the int32 element-offset '
+                f'range of the kernels (2**31-1); split the batch')
         bias = delta_bias if has_bias else u
         strideB = B.stride(0)
         du = torch.empty_like(u)
@@ -756,8 +779,12 @@ class SelectiveScanTritonFn(torch.autograd.Function):
         cfg = ctx.scan_cfg
         sdo_b, sdo_c = dout.stride(0), dout.stride(1)
         grid = (triton.cdiv(C, cfg[0]), batch, 1)
-        key = ("bwd", _dev(), batch, C, L, u.dtype, B.dtype, has_bias,
-               ctx.delta_softplus, strideB, sdo_b, sdo_c, cfg)
+        key = ("bwd", _dev(), batch, C, L, u.dtype, delta.dtype, A.dtype, B.dtype,
+               bias.dtype, has_bias, ctx.delta_softplus, strideB, sdo_b, sdo_c, cfg,
+               u.data_ptr() & 15 == 0, delta.data_ptr() & 15 == 0, A.data_ptr() & 15 == 0,
+               B.data_ptr() & 15 == 0, bias.data_ptr() & 15 == 0, dout.data_ptr() & 15 == 0,
+               du.data_ptr() & 15 == 0, ddelta.data_ptr() & 15 == 0, dA.data_ptr() & 15 == 0,
+               dB.data_ptr() & 15 == 0)
         runner = _RUNNER_CACHE.get(key)
         if runner is None:
             compiled = _bwd_compile(u, delta, A, B, bias, dout, out, du, ddelta,

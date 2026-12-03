@@ -1,7 +1,11 @@
-"""Fused LayerNorm over the channel dim of an NCHW tensor, forward + backward.
+"""Fused LayerNorm over the channel dim of an NCHW tensor.
 
     u = x + r_pre
-    y = (LN(u) * w + b + r_post) * gate
+    y = (LN(u) * w + b + r_post) * gate            # fused_layernorm  (fwd + bwd)
+
+and the inference-only double normalisation of the mixer tail
+
+    y = LN((LN(x) * w + b + r_post) * gate) * pw + pb   # fused_ln_gate_ln (fwd)
 
 replaces  permute -> LayerNorm -> permute -> contiguous  (two full copies per
 normalisation in the original LayerNorm2d) plus the separate residual / gate
@@ -13,8 +17,6 @@ NCHW storage: every channel row of the tile is a contiguous run of pixels.
 The backward program walks several tiles so that the dgamma / dbeta partial
 sums are accumulated in registers and added once per program.
 """
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -160,7 +162,7 @@ def _plan(_key, jit_fn, grid, args, num_warps, **constexprs):
 def _ln_cfg(C):
     bc = _next_pow2(C)
     bh = max(4, min(64, 4096 // bc))
-    return bc, bh, int(os.environ.get("A2M_LN_WARPS", "4"))
+    return bc, bh, 4
 
 
 class FusedLayerNorm(torch.autograd.Function):
@@ -209,7 +211,7 @@ class FusedLayerNorm(torch.autograd.Function):
         dg = torch.empty_like(gate) if gate_mode else x
         buf = torch.zeros(2 * C, dtype=torch.float32, device=x.device)
         dw, db = buf[:C], buf[C:]
-        tps = max(1, min(nt, int(os.environ.get("A2M_LN_TPS", "8"))))
+        tps = max(1, min(nt, 8))
         args = (dy, x, r_pre if pre else x, r_post if post else x, gate if gate_mode else x,
                 weight, bias, dx, drp, dro, dg, dw, db, mean, rstd)
         plan_fast(_ln_bwd, ('lnbwd', B, C, HW, x.device.index, x.dtype, dy.dtype, weight.dtype,
@@ -259,3 +261,75 @@ def fused_layernorm(x, weight, bias, r_pre=None, r_post=None, gate=None, gate_mo
                                   out_dtype or x.dtype, gate_mode)
     return FusedLayerNorm.apply(x, r_pre, r_post, gate, weight, bias, eps,
                                 out_dtype or x.dtype, gate_mode)
+
+
+@triton.jit
+def _ln_gate_ln_fwd(X, RP, G, NW, NB, PW, PB, Y, MEAN, RSTD, eps,
+                    HW: tl.constexpr, C: tl.constexpr, BC: tl.constexpr, BH: tl.constexpr,
+                    GATE: tl.constexpr):
+    pid = tl.program_id(0)
+    tiles = tl.cdiv(HW, BH)
+    b = pid // tiles
+    hw = (pid % tiles) * BH + tl.arange(0, BH)
+    m = hw < HW
+    c = tl.arange(0, BC)
+    cm = c < C
+    msk = cm[:, None] & m[None, :]
+    off = b * C * HW + c[:, None] * HW + hw[None, :]
+
+    x = tl.load(X + off, mask=msk, other=0.0).to(tl.float32)
+    mean = tl.sum(tl.where(msk, x, 0.0), 0) / C
+    xc = tl.where(msk, x - mean[None, :], 0.0)
+    rstd = 1.0 / tl.sqrt(tl.sum(xc * xc, 0) / C + eps)
+    nw = tl.load(NW + c, mask=cm, other=0.0)
+    nb = tl.load(NB + c, mask=cm, other=0.0)
+    z = xc * rstd[None, :] * nw[:, None] + nb[:, None]
+    z += tl.load(RP + off, mask=msk, other=0.0).to(tl.float32)
+    g = tl.load(G + off, mask=msk, other=0.0).to(tl.float32)
+    if GATE == 1:
+        z *= g
+    elif GATE == 2:
+        z *= _silu(g)
+
+    mean2 = tl.sum(tl.where(msk, z, 0.0), 0) / C
+    zc = tl.where(msk, z - mean2[None, :], 0.0)
+    rstd2 = 1.0 / tl.sqrt(tl.sum(zc * zc, 0) / C + eps)
+    pw = tl.load(PW + c, mask=cm, other=0.0)
+    pb = tl.load(PB + c, mask=cm, other=0.0)
+    out = zc * rstd2[None, :] * pw[:, None] + pb[:, None]
+    tl.store(Y + off, out, mask=msk)
+    # the second normalisation statistics are the ones a backward would need
+    tl.store(MEAN + b * HW + hw, mean2, mask=m)
+    tl.store(RSTD + b * HW + hw, rstd2, mask=m)
+
+
+def fused_ln_gate_ln(x, r_post, gate, norm_w, norm_b, proj_w, proj_b,
+                     gate_mode=1, eps=1e-6, _bh=None, _warps=4):
+    """out = LN( (LN(x)*norm_w + norm_b + r_post) * gate ) * proj_w + proj_b, fp32.
+
+    Inference only: both normalisations reduce over the same channel axis at the
+    same pixel, so the intermediate stays in registers - one launch instead of
+    two and one less round trip of the (B, C, H, W) tensor.  Training runs the
+    two `fused_layernorm` calls instead (each has a tested backward).
+    """
+    B, C, H, W = x.shape
+    HW = H * W
+    x = x.contiguous()
+    if not r_post.is_contiguous():
+        r_post = r_post.contiguous()
+    if not gate.is_contiguous():
+        gate = gate.contiguous()
+    y = torch.empty((B, C, H, W), dtype=torch.float32, device=x.device)
+    bc = _next_pow2(C)
+    # keep BC*BH <= 2048: with 4096 the two live [BC,BH] blocks spill for C >= 256
+    bh = _bh or max(4, min(64, 2048 // bc))
+    warps = _warps if _warps else (4 if bc <= 256 else 8)
+    nt = triton.cdiv(HW, bh)
+    mean = _buf('lng_mean', (B, HW), torch.float32, x.device)
+    rstd = _buf('lng_rstd', (B, HW), torch.float32, x.device)
+    args = (x, r_post, gate, norm_w, norm_b, proj_w, proj_b, y, mean, rstd, eps)
+    plan_fast(_ln_gate_ln_fwd, ('lng', B, C, HW, x.device.index, x.dtype, r_post.dtype, gate.dtype,
+                               bc, bh, gate_mode, warps),
+              (B * nt,), args, num_warps=warps,
+              HW=HW, C=C, BC=bc, BH=bh, GATE=gate_mode)(args)
+    return y

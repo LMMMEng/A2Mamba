@@ -161,8 +161,15 @@ def fused_rope_split(qkv, sin, cos, num_heads, scale, out_dtype=None):
     B, C3, H, W = qkv.shape
     C = C3 // 3
     d = C // num_heads
-    assert num_heads % 2 == 0 and d * num_heads == C and qkv.is_contiguous()
-    assert d % 2 == 0, 'RoPE pairs adjacent channels; an odd head dim has no partner'
+    if num_heads % 2 or d * num_heads != C:
+        raise ValueError(
+            f'num_heads={num_heads} does not evenly split C={C} into pairs '
+            f'(the reference raises an einops error here too)')
+    assert qkv.is_contiguous()
+    if d % 2:
+        raise ValueError(
+            f'head dim {d} is odd; RoPE pairs adjacent channels, the reference '
+            f'also refuses this shape')
     half = num_heads // 2
     HW = H * W
     qk_dtype = out_dtype or torch.promote_types(qkv.dtype, cos.dtype)
