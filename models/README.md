@@ -9,7 +9,11 @@ There are two implementations of A2Mamba:
 - **`a2mamba_fast.py`**: an AI-assisted implementation accelerated with Triton, providing faster inference and training with numerically equivalent outputs.
 - **`mass_fast.py`**: the fast implementation of the MASS token mixer.
 
->💡 Please run `pip install triton==2.3.1` before using the fast implementations.
+💡**Note**: 
+- Please run `pip install triton==2.3.1` before using the fast implementations.    
+- The fast implementations provide faster inference and produce outputs identical to those of the original implementation. However, we have not extensively benchmarked these implementations for training. If you encounter any issues during training, please switch back to the original implementation. Once training is complete, you can load the trained weights into the fast implementation for accelerated inference.
+
+
 
 
 ## Speed Evaluations
